@@ -297,28 +297,43 @@ class Execution:
             base, key = origin(row['api_url']), self.calls.credential(row)
             endpoint, arguments, streaming = self.request(value, model)
         except (ValueError, Conflict):
+            self.calls.diagnosed(row['id'], 'prepare', 'request_preparation_failed')
             self.calls.rejected(row['id'])
             raise
         headers = {'Authorization': 'Bearer ' + key, 'Accept': 'text/event-stream, application/json' if streaming else 'application/json'}
         if streaming and self.actor_auth:
             headers['x-openai-actor-authorization'] = self.actor_auth
+        stage, status, request_id = 'transport', None, None
         try:
             if self.transport is None and json.loads(row['proxy_json']) != {'mode': 'direct'}:
                 raise ProxyUnavailable()
             with self.transport(organization, json.loads(row['proxy_json'])) if self.transport else nullcontext(self.client) as client:
                 with client.stream('POST', base + endpoint, headers=headers, timeout=300,
                                    follow_redirects=False, **arguments) as response:
+                    stage, status = 'response', response.status_code
+                    request_id = response.headers.get('x-request-id')
+                    if request_id and key in request_id:
+                        request_id = None
                     if response.status_code in {400, 401, 403, 422}:
+                        self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
                         self.calls.rejected(row['id'])
                     elif response.is_success:
+                        stage = 'decode'
                         self.finish(row['id'], read_result(response, streaming))
+                    else:
+                        self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
         except ProxyUnavailable:
+            self.calls.diagnosed(row['id'], 'prepare', 'proxy_unavailable')
             self.calls.rejected(row['id'])
             raise Conflict('proxy_unavailable') from None
         except UpstreamGenerationFailed as exc:
             self.finish(row['id'], None, reason_code=exc.reason_code, provider_id=exc.provider_id, error_detail=exc.detail)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, OSError, Image.DecompressionBombError):
-            pass
+        except httpx.TimeoutException:
+            self.calls.diagnosed(row['id'], stage, 'upstream_timeout', status, request_id)
+        except httpx.HTTPError:
+            self.calls.diagnosed(row['id'], stage, 'upstream_transport_error', status, request_id)
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, Image.DecompressionBombError):
+            self.calls.diagnosed(row['id'], stage, 'invalid_image_response', status, request_id)
         return self.calls.project(self.calls.get(organization, row['id'], caller))
 
     def finish(self, call_id, output, *, reason_code=None, provider_id=None, error_detail=None):

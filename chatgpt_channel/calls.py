@@ -61,6 +61,10 @@ class Calls:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN reason_code TEXT')
             if 'error_json' not in columns:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN error_json TEXT')
+            for name, kind in [('diagnostic_code', 'TEXT'), ('diagnostic_stage', 'TEXT'),
+                               ('upstream_status', 'INTEGER')]:
+                if name not in columns:
+                    db.execute(f'ALTER TABLE channel_calls ADD COLUMN {name} {kind}')
 
     @staticmethod
     def project(row):
@@ -79,7 +83,7 @@ class Calls:
                 'media': 'image', 'operation': row.get('action', 'generate'), 'duration_seconds': elapsed,
                 'duration_source': 'local_elapsed' if elapsed is not None else 'unknown',
                 'state': row['state'], 'accepted': None if row['accepted'] is None else bool(row['accepted']),
-                'revision': row['revision'], 'reason_code': row.get('reason_code'),
+                'revision': row['revision'], 'reason_code': row.get('reason_code') or row.get('diagnostic_code'),
                 'error': error_detail,
                 'budget': {'amount': row['budget_amount'], 'unit': 'USD', 'source': 'unknown'},
                 'settlement': {'amount': row['settlement_amount'], 'unit': 'USD',
@@ -244,6 +248,25 @@ class Calls:
             db.execute("UPDATE channel_calls SET provider_request_id=?,state='queued',accepted=1,"
                        "revision=revision+1,updated_at=? WHERE id=? AND accepted IS NULL",
                        (remote, now(), call_id))
+
+    def diagnosed(self, call_id, stage, code, status=None, request_id=None):
+        # Finite codes only: never persist exception text, response bodies or credentials.
+        if stage not in {'prepare', 'transport', 'response', 'decode'} or code not in {
+                'request_preparation_failed', 'proxy_unavailable', 'upstream_timeout',
+                'upstream_transport_error', 'upstream_http_error', 'invalid_image_response'}:
+            raise ValueError('invalid_diagnostic')
+        if status is not None and (type(status) is not int or not 100 <= status <= 599):
+            raise ValueError('invalid_diagnostic_status')
+        import re
+        if not isinstance(request_id, str) or not re.fullmatch(
+                r'(?:req_[A-Za-z0-9_-]{1,120}|[0-9a-fA-F]{16,64}|'
+                r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})', request_id):
+            request_id = None
+        with self.store.connect() as db:
+            db.execute('UPDATE channel_calls SET diagnostic_code=?,diagnostic_stage=?,upstream_status=?,'
+                       'provider_request_id=COALESCE(?,provider_request_id),updated_at=?,revision=revision+1 '
+                       "WHERE id=? AND state NOT IN ('completed','failed')",
+                       (code, stage, status, request_id, now(), call_id))
 
     def rejected(self, call_id, reason=None):
         with self.store.connect() as db:

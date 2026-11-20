@@ -33,12 +33,16 @@ class ExecutionTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.requests, self.mode = [], 'success'
+        self.upstream_request_id = 'req_safe_test_identifier'
         def upstream(request):
             self.requests.append(request)
             if self.mode == 'timeout':
-                raise httpx.ReadTimeout('synthetic interruption')
-            if self.mode in {'400', '429', '500'}:
-                return httpx.Response(int(self.mode))
+                raise httpx.ReadTimeout('synthetic-test-key must never be persisted')
+            if self.mode == 'transport':
+                raise httpx.ConnectError('synthetic-test-key must never be persisted')
+            if self.mode in {'400', '404', '429', '500'}:
+                return httpx.Response(int(self.mode), content='synthetic-test-key private upstream body',
+                    headers={'x-request-id': self.upstream_request_id})
             if self.mode == 'partial':
                 data = {'type': 'response.image_generation_call.partial_image', 'partial_image_b64': IMAGE}
                 return httpx.Response(200, content='data: ' + json.dumps(data) + '\n\ndata: [DONE]\n\n')
@@ -184,6 +188,45 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(self.service.calls.get('org', result['call_id'])['reservation_amount'], '0')
         self.assertEqual(self.submit().json(), result)
         self.assertEqual(len(self.requests), 1)
+
+    def test_failure_diagnostics_survive_recovery_without_reposting_or_releasing_budget(self):
+        cases = [('404', 'upstream_http_error', 'response', 404),
+                 ('429', 'upstream_http_error', 'response', 429),
+                 ('500', 'upstream_http_error', 'response', 500),
+                 ('timeout', 'upstream_timeout', 'transport', None),
+                 ('transport', 'upstream_transport_error', 'transport', None),
+                 ('bad', 'invalid_image_response', 'decode', 200)]
+        for mode, reason, stage, status in cases:
+            with self.subTest(mode=mode):
+                self.mode = mode
+                result = self.submit(mode).json()
+                self.assertEqual(result['state'], 'acceptance_unknown')
+                self.assertIsNone(result['accepted'])
+                self.assertEqual(result['reason_code'], reason)
+                row = self.service.calls.get('org', result['call_id'])
+                self.assertEqual(row['diagnostic_stage'], stage)
+                self.assertEqual(row['upstream_status'], status)
+                self.assertEqual(row['reservation_amount'], '2')
+                self.assertEqual(row['provider_request_id'], self.upstream_request_id if mode.isdigit() else None)
+                reopened = ChatGPT(Store(str(self.path), self.key), self.http)
+                self.assertEqual(reopened.execution.submit('org', 'image-mcp', mode, mode, MODEL,
+                    {'prompt': 'synthetic test'}, None, '2'), result)
+        self.assertEqual(len(self.requests), len(cases))
+        self.assertNotIn(b'synthetic-test-key', self.path.read_bytes())
+        self.assertNotIn(b'private upstream body', self.path.read_bytes())
+
+    def test_untrusted_request_ids_are_not_saved_and_rejection_semantics_remain(self):
+        self.mode = '400'
+        for index, identifier in enumerate(['https://secret.invalid/token', 'req_synthetic-test-key', 'Bearer private-token']):
+            self.upstream_request_id = identifier
+            result = self.submit('unsafe-' + str(index)).json()
+            self.assertEqual(result['state'], 'rejected')
+            self.assertFalse(result['accepted'])
+            self.assertEqual(result['reason_code'], 'upstream_http_error')
+            row = self.service.calls.get('org', result['call_id'])
+            self.assertIsNone(row['provider_request_id'])
+            self.assertEqual(row['reservation_amount'], '0')
+            self.assertNotIn(identifier.encode(), self.path.read_bytes())
 
     def test_invalid_inputs_and_unauthorized_callers_never_reach_gateway(self):
         self.assertEqual(self.api.post('/v1/calls').status_code, 401)
