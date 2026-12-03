@@ -468,30 +468,51 @@ class Execution:
             if self.transport is None and json.loads(row['proxy_json']) != {'mode': 'direct'}:
                 raise ProxyUnavailable()
             with self.transport(organization, json.loads(row['proxy_json'])) if self.transport else nullcontext(self.client) as client:
-                with client.stream('POST', base + endpoint, headers=headers, timeout=300,
-                                   follow_redirects=False, **arguments) as response:
-                    stage, status = 'response', response.status_code
-                    request_id = response.headers.get('x-request-id')
-                    if request_id and key in request_id:
-                        request_id = None
-                    if response.status_code in {400, 401, 403, 422}:
-                        self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
-                        self.calls.rejected(row['id'])
-                    elif response.is_success:
-                        stage = 'decode'
-                        images_out, provider_response_id = read_result(response, streaming)
-                        self.finish(
-                            row['id'],
-                            images_out,
-                            provider_id=request_id,
-                            provider_response_id=provider_response_id,
-                            session_id=session_id,
-                            organization=organization,
-                            account_id=row['account_id'],
-                            prompt_text=value['prompt'],
-                        )
-                    else:
-                        self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
+                session_mode = session_context.get('session_mode') if session_context else None
+                for attempt in range(2):
+                    with client.stream('POST', base + endpoint, headers=headers, timeout=300,
+                                       follow_redirects=False, **arguments) as response:
+                        stage, status = 'response', response.status_code
+                        request_id = response.headers.get('x-request-id')
+                        if request_id and key in request_id:
+                            request_id = None
+                        if response.status_code in {400, 401, 403, 422}:
+                            err_text = ''
+                            try:
+                                err_text = response.read().decode('utf-8', errors='replace')[:2000]
+                            except Exception:
+                                err_text = ''
+                            if (
+                                attempt == 0
+                                and response.status_code == 400
+                                and streaming
+                                and session_mode == 'auto'
+                                and isinstance(arguments.get('json'), dict)
+                                and 'previous_response_id' in arguments['json']
+                                and 'previous_response_id' in err_text
+                            ):
+                                arguments = {'json': {k: v for k, v in arguments['json'].items() if k != 'previous_response_id'}}
+                                continue
+                            self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
+                            self.calls.rejected(row['id'])
+                            break
+                        elif response.is_success:
+                            stage = 'decode'
+                            images_out, provider_response_id = read_result(response, streaming)
+                            self.finish(
+                                row['id'],
+                                images_out,
+                                provider_id=request_id,
+                                provider_response_id=provider_response_id,
+                                session_id=session_id,
+                                organization=organization,
+                                account_id=row['account_id'],
+                                prompt_text=value['prompt'],
+                            )
+                            break
+                        else:
+                            self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
+                            break
         except ProxyUnavailable:
             self.calls.diagnosed(row['id'], 'prepare', 'proxy_unavailable')
             self.calls.rejected(row['id'])
