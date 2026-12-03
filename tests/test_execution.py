@@ -48,9 +48,21 @@ class ExecutionTest(unittest.TestCase):
                 return httpx.Response(200, content='data: ' + json.dumps(data) + '\n\ndata: [DONE]\n\n')
             if self.mode == 'sse':
                 partial = {'type': 'response.image_generation_call.partial_image', 'partial_image_b64': 'not-final'}
-                final = {'item': {'type': 'image_generation_call', 'status': 'completed', 'result': IMAGE}}
+                final = {'item': {'id': 'ig_single', 'type': 'image_generation_call', 'status': 'completed', 'result': IMAGE}}
+                done = {'type': 'response.completed', 'response': {'id': f'resp_turn_{len(self.requests)}', 'status': 'completed', 'output': [final['item']]}}
                 return httpx.Response(200, content='data: ' + json.dumps(partial) + '\n\n'
-                    + 'event: response.output_item.done\ndata: ' + json.dumps(final) + '\n\ndata: [DONE]\n\n')
+                    + 'event: response.output_item.done\ndata: ' + json.dumps(final) + '\n\n'
+                    + 'event: response.completed\ndata: ' + json.dumps(done) + '\n\ndata: [DONE]\n\n')
+            if self.mode == 'sse_multi':
+                buf2 = io.BytesIO()
+                Image.new('RGB', (4, 4), (90, 120, 150)).save(buf2, format='PNG')
+                img2 = base64.b64encode(buf2.getvalue()).decode()
+                item1 = {'id': 'ig_1', 'type': 'image_generation_call', 'status': 'completed', 'result': IMAGE}
+                item2 = {'id': 'ig_2', 'type': 'image_generation_call', 'status': 'completed', 'result': img2}
+                done = {'type': 'response.completed', 'response': {'id': f'resp_multi_{len(self.requests)}', 'status': 'completed', 'output': [item1, item2]}}
+                return httpx.Response(200, content='event: response.output_item.done\ndata: ' + json.dumps({'item': item1}) + '\n\n'
+                    + 'event: response.output_item.done\ndata: ' + json.dumps({'item': item2}) + '\n\n'
+                    + 'event: response.completed\ndata: ' + json.dumps(done) + '\n\ndata: [DONE]\n\n')
             if self.mode == 'sse_safety_refusal':
                 tool_fail = {'item': {'type': 'image_generation_call', 'status': 'failed'}}
                 msg = {'item': {'type': 'message', 'content': [{'type': 'output_text', 'text': '抱歉，我无法按原描述生成该图像。'}]}}
@@ -294,3 +306,80 @@ class ExecutionTest(unittest.TestCase):
                 again = self.submit(f'op-{mode}', payload={'prompt': 'edit', 'action': 'edit', 'images': [REFERENCE]}).json()
                 self.assertEqual(again['state'], 'failed')
                 self.assertEqual(again['reason_code'], expected_reason)
+
+    def test_session_chaining_auto_ws_native_and_history_replay(self):
+        self.service.execution.prefer_responses = False
+        self.mode = 'sse'
+        first = self.submit('sess-turn-1', payload={'prompt': 'frame 1 wide shot', 'session_id': 'mv-set-01'}).json()
+        self.assertEqual(first['state'], 'completed')
+        self.assertEqual(first['session_id'], 'mv-set-01')
+        self.assertEqual(first['provider_response_id'], 'resp_turn_1')
+        req1 = json.loads(self.requests[0].content)
+        self.assertEqual(self.requests[0].url.path, '/v1/responses')
+        self.assertEqual(req1['prompt_cache_key'], 'vf-img-sess-mv-set-01')
+        self.assertNotIn('previous_response_id', req1)
+
+        # Turn 2 in default auto mode: sends previous_response_id AND replays turn 1 image anchor
+        second = self.submit('sess-turn-2', payload={'prompt': 'frame 2 closeup', 'session_id': 'mv-set-01'}).json()
+        self.assertEqual(second['state'], 'completed')
+        self.assertEqual(second['provider_response_id'], 'resp_turn_2')
+        req2 = json.loads(self.requests[1].content)
+        self.assertEqual(req2['previous_response_id'], 'resp_turn_1')
+        self.assertEqual(req2['prompt_cache_key'], 'vf-img-sess-mv-set-01')
+        self.assertEqual(req2['tools'][0]['action'], 'edit')
+        self.assertGreater(len(req2['input']), 1)
+        self.assertTrue(any(
+            part.get('type') == 'input_image'
+            for msg in req2['input']
+            for part in msg.get('content', [])
+        ))
+
+        # Turn 3 in ws_native mode: sends previous_response_id ONLY, no replayed prior images
+        third = self.submit('sess-turn-3', payload={
+            'prompt': 'frame 3 reverse angle', 'session_id': 'mv-set-01', 'session_mode': 'ws_native'}).json()
+        self.assertEqual(third['state'], 'completed')
+        req3 = json.loads(self.requests[2].content)
+        self.assertEqual(req3['previous_response_id'], 'resp_turn_2')
+        self.assertEqual(len(req3['input']), 1)
+        self.assertEqual(req3['tools'][0]['action'], 'generate')
+
+        # Turn 4 in history_replay mode: omits previous_response_id, keeps replayed anchors
+        fourth = self.submit('sess-turn-4', payload={
+            'prompt': 'frame 4 ending', 'session_id': 'mv-set-01', 'session_mode': 'history_replay'}).json()
+        self.assertEqual(fourth['state'], 'completed')
+        req4 = json.loads(self.requests[3].content)
+        self.assertNotIn('previous_response_id', req4)
+        self.assertGreater(len(req4['input']), 1)
+
+    def test_session_pins_account_and_rejects_mismatch(self):
+        self.mode = 'sse'
+        other = self.service.accounts.create('org', 'admin', 'create-2', {
+            'api_url': 'https://gateway.example.invalid/v1', 'api_key': 'synthetic-test-key-2',
+            'proxy': {'mode': 'direct'}, 'default': False, 'registration': {'budget_limit': '20'}})
+        other = self.service.accounts.checked('org', 'admin', other['account_id'], 1, 'active')
+        first = self.submit('pin-1', payload={'prompt': 'shot 1', 'session_id': 'pin-sess'}).json()
+        self.assertEqual(first['account_id'], self.account['account_id'])
+        mismatch = self.submit('pin-2', account_id=other['account_id'],
+                               payload={'prompt': 'shot 2', 'session_id': 'pin-sess'})
+        self.assertEqual(mismatch.status_code, 409)
+        self.assertEqual(mismatch.json()['error'], 'session_account_mismatch')
+
+    def test_previous_call_id_and_multi_image_result(self):
+        self.mode = 'sse_multi'
+        first = self.submit('multi-1', payload={'prompt': 'draw 2 panels', 'allow_multi_image': True}).json()
+        self.assertEqual(first['state'], 'completed')
+        req1 = json.loads(self.requests[0].content)
+        self.assertEqual(req1['tool_choice'], 'auto')
+        res1 = self.api.get('/v1/calls/' + first['call_id'] + '/result', headers=self.headers).json()
+        self.assertEqual(res1['image']['data'], IMAGE)
+        self.assertEqual(len(res1['images']), 2)
+        self.assertEqual(res1['images'][0]['data'], IMAGE)
+        self.assertNotEqual(res1['images'][1]['data'], IMAGE)
+
+        # Continue directly via previous_call_id without specifying session_id
+        self.mode = 'sse'
+        cont = self.submit('multi-2', payload={'prompt': 'panel 3', 'previous_call_id': first['call_id']}).json()
+        self.assertEqual(cont['state'], 'completed')
+        self.assertEqual(cont['session_id'], f"call-{first['call_id']}")
+        req2 = json.loads(self.requests[1].content)
+        self.assertEqual(req2['previous_response_id'], 'resp_multi_1')

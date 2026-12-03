@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import uuid
 from contextlib import nullcontext
 
 import httpx
@@ -32,6 +33,9 @@ NEGATIVE_BLOCK = re.compile(
 SIZES_4K = {'2048x1152': '3840x2160', '1152x2048': '2160x3840', '1024x1024': '2048x2048',
             '2048x2048': '2048x2048', '1792x1344': '2880x2160', '1344x1792': '2160x2880',
             '1536x1024': '3072x2048', '1024x1536': '2048x3072'}
+SESSION_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+SESSION_MODES = {'auto', 'ws_native', 'history_replay'}
+SESSION_MAX_REPLAY_IMAGES = 3
 
 
 def _aspect_ratio_tag(size: str) -> str | None:
@@ -48,7 +52,8 @@ def _aspect_ratio_tag(size: str) -> str | None:
 
 def payload(value):
     if not isinstance(value, dict) or set(value) - {
-            'prompt', 'action', 'size', 'prefer_4k', 'quality', 'complexity', 'background', 'images', 'mask', 'instructions'}:
+            'prompt', 'action', 'size', 'prefer_4k', 'quality', 'complexity', 'background', 'images', 'mask', 'instructions',
+            'session_id', 'previous_call_id', 'session_mode', 'allow_multi_image'}:
         raise ValueError('invalid_payload')
     if not isinstance(value.get('prompt'), str) or not value['prompt'].strip() or len(value['prompt']) > 32000:
         raise ValueError('invalid_prompt')
@@ -70,6 +75,21 @@ def payload(value):
     instructions = value.get('instructions')
     if instructions is not None and (not isinstance(instructions, str) or len(instructions) > 32000):
         raise ValueError('invalid_instructions')
+    session_id = value.get('session_id')
+    if session_id is not None:
+        if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError('invalid_session_id')
+    previous_call_id = value.get('previous_call_id')
+    if previous_call_id is not None:
+        if not isinstance(previous_call_id, str):
+            raise ValueError('invalid_previous_call_id')
+        previous_call_id = str(uuid.UUID(previous_call_id))
+    session_mode = value.get('session_mode', 'auto')
+    if not isinstance(session_mode, str) or session_mode not in SESSION_MODES:
+        raise ValueError('unsupported_parameter')
+    allow_multi_image = value.get('allow_multi_image', False)
+    if type(allow_multi_image) is not bool:
+        raise ValueError('unsupported_parameter')
     images = value.get('images', [])
     if not isinstance(images, list) or len(images) > 12 or (action == 'generate' and (images or value.get('mask'))) or (action == 'edit' and not images):
         raise ValueError('invalid_references')
@@ -83,6 +103,14 @@ def payload(value):
                   'instructions': instructions}
     if complexity is not None:
         normalized['complexity'] = complexity
+    if session_id is not None:
+        normalized['session_id'] = session_id
+    if previous_call_id is not None:
+        normalized['previous_call_id'] = previous_call_id
+    if session_id is not None or previous_call_id is not None:
+        normalized['session_mode'] = session_mode
+    if allow_multi_image:
+        normalized['allow_multi_image'] = True
     return normalized
 
 
@@ -165,21 +193,38 @@ def _classify_sse_failure(events) -> tuple[str | None, str | None, str | None]:
     return None, provider_id, None
 
 
-def final_image(data, *, sse=False):
-    """Only complete image results count; partial stream frames are never final."""
-    encoded = None
+def final_images(data, *, sse=False):
+    """Collect all complete image results in order and extract upstream response_id; partial frames never count."""
+    encoded_list: list[str] = []
+    seen_keys: set[str] = set()
+    provider_response_id: str | None = None
+
+    def _append_image(item_id, encoded):
+        if not isinstance(encoded, str) or not encoded:
+            return
+        dedupe_key = f'id:{item_id}' if isinstance(item_id, str) and item_id.strip() else f'b64:{encoded[:64]}:{len(encoded)}'
+        if dedupe_key in seen_keys:
+            return
+        seen_keys.add(dedupe_key)
+        encoded_list.append(encoded)
+
     if sse:
         for event in data:
+            if not isinstance(event, dict):
+                continue
+            resp = event.get('response') if isinstance(event.get('response'), dict) else {}
+            rid = resp.get('id') or event.get('response_id')
+            if isinstance(rid, str) and rid.strip() and len(rid) <= 256:
+                provider_response_id = rid.strip()
             item = event.get('item', {})
             if event.get('type') in {'response.output_item.done', 'output_item.done'}:
-                if item.get('type') == 'image_generation_call' and item.get('status') == 'completed':
-                    encoded = item.get('result')
+                if isinstance(item, dict) and item.get('type') == 'image_generation_call' and item.get('status') == 'completed':
+                    _append_image(item.get('id'), item.get('result'))
             if event.get('type') == 'response.completed':
-                response = event.get('response', {})
-                for item in response.get('output', []):
-                    if item.get('type') == 'image_generation_call' and item.get('status') == 'completed':
-                        encoded = item.get('result')
-        if not isinstance(encoded, str):
+                for out_item in resp.get('output', []):
+                    if isinstance(out_item, dict) and out_item.get('type') == 'image_generation_call' and out_item.get('status') == 'completed':
+                        _append_image(out_item.get('id'), out_item.get('result'))
+        if not encoded_list:
             reason_code, provider_id, detail = _classify_sse_failure(data)
             if reason_code is not None:
                 raise UpstreamGenerationFailed(reason_code, provider_id, detail)
@@ -192,14 +237,26 @@ def final_image(data, *, sse=False):
             reason = 'image_safety' if any(k in code or k in msg for k in ('safety', 'policy', 'moderation', 'content_filter')) else 'upstream_failed'
             raise UpstreamGenerationFailed(reason, detail=raw_msg[:2000] if raw_msg else None)
         items = data.get('data') if isinstance(data, dict) else None
-        if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
-            encoded = items[0].get('b64_json')
-    if not isinstance(encoded, str) or len(encoded) > MAX_BYTES * 4 // 3 + 4:
+        if isinstance(items, list) and items:
+            for idx, entry in enumerate(items):
+                if isinstance(entry, dict) and isinstance(entry.get('b64_json'), str):
+                    _append_image(f'idx:{idx}', entry.get('b64_json'))
+    if not encoded_list:
         raise ValueError('missing_final_image')
-    decoded = base64.b64decode(encoded, validate=True)
-    with Image.open(io.BytesIO(decoded)) as output:
-        mime = Image.MIME.get(output.format)
-    return image({'mime_type': mime, 'data': encoded})
+    validated = []
+    for encoded in encoded_list:
+        if not isinstance(encoded, str) or len(encoded) > MAX_BYTES * 4 // 3 + 4:
+            raise ValueError('missing_final_image')
+        decoded = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(decoded)) as output:
+            mime = Image.MIME.get(output.format)
+        validated.append(image({'mime_type': mime, 'data': encoded}))
+    return validated, provider_response_id
+
+
+def final_image(data, *, sse=False):
+    images_list, _ = final_images(data, sse=sse)
+    return images_list[-1]
 
 
 def read_result(response, streaming):
@@ -209,7 +266,7 @@ def read_result(response, streaming):
         if len(raw) > 128 * 1024 * 1024:
             raise ValueError('response_too_large')
     if not streaming:
-        return final_image(json.loads(raw))
+        return final_images(json.loads(raw))
     events, lines, event_type = [], [], ''
     def flush():
         if not lines:
@@ -230,7 +287,7 @@ def read_result(response, streaming):
             event_type = line[6:].strip()
         elif line.startswith('data:'):
             lines.append(line[5:].strip())
-    return final_image(events, sse=True)
+    return final_images(events, sse=True)
 
 
 class Execution:
@@ -247,25 +304,119 @@ class Execution:
             db.execute('CREATE TABLE IF NOT EXISTS channel_results ('
                        'call_id TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, created_at TEXT NOT NULL)')
 
-    def request(self, value, model):
+    def _load_stored_images(self, call_id):
+        with self.calls.store.connect() as db:
+            row = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (call_id,)).fetchone()
+        if row is None:
+            return []
+        decoded = json.loads(self.calls.store.cipher.decrypt(row['ciphertext']))
+        if isinstance(decoded, dict) and isinstance(decoded.get('images'), list):
+            return [item for item in decoded['images'] if isinstance(item, dict) and item.get('data')]
+        if isinstance(decoded, dict) and decoded.get('data'):
+            return [decoded]
+        return []
+
+    def _build_session_context(self, organization, caller, value):
+        session_id = value.get('session_id')
+        previous_call_id = value.get('previous_call_id')
+        if not session_id and not previous_call_id:
+            return None, None
+        prev_call = None
+        if previous_call_id:
+            prev_call = self.calls.get(organization, previous_call_id, caller)
+            if prev_call.get('session_id'):
+                if session_id and session_id != prev_call['session_id']:
+                    raise Conflict('session_mismatch')
+                session_id = prev_call['session_id']
+            elif not session_id:
+                session_id = f'call-{previous_call_id}'
+        session = self.calls.get_session(organization, session_id)
+        turns = list(session['turns']) if session else []
+        last_response_id = session.get('last_response_id') if session else None
+        if prev_call is not None:
+            if prev_call.get('provider_response_id'):
+                last_response_id = prev_call['provider_response_id']
+            if not any(isinstance(t, dict) and t.get('call_id') == prev_call['id'] for t in turns):
+                turns.append({'call_id': prev_call['id'], 'prompt': '', 'response_id': prev_call.get('provider_response_id')})
+        session_mode = value.get('session_mode', 'auto')
+        replay_turns = []
+        if session_mode in {'auto', 'history_replay'} and turns:
+            # Sliding window: anchor first turn + latest turns up to SESSION_MAX_REPLAY_IMAGES
+            if len(turns) <= SESSION_MAX_REPLAY_IMAGES:
+                selected = turns
+            else:
+                selected = [turns[0], *turns[-(SESSION_MAX_REPLAY_IMAGES - 1):]]
+            max_replay_budget = max(0, 12 - len(value['images']))
+            for turn in selected:
+                if len(replay_turns) >= max_replay_budget:
+                    break
+                turn_images = self._load_stored_images(turn.get('call_id'))
+                if turn_images:
+                    replay_turns.append({
+                        'call_id': turn.get('call_id'),
+                        'prompt': turn.get('prompt') or '',
+                        'image': turn_images[0],
+                    })
+        context = {
+            'session_id': session_id,
+            'session_mode': session_mode,
+            'prompt_cache_key': (session or {}).get('prompt_cache_key') or f'vf-img-sess-{session_id}',
+            'last_response_id': last_response_id,
+            'replay_turns': replay_turns,
+            'pinned_account_id': (session or {}).get('account_id') or (prev_call.get('account_id') if prev_call else None),
+        }
+        return session_id, context
+
+    def request(self, value, model, *, session_context=None):
         size = value['size']
         if value['prefer_4k']:
             width, height = map(int, size.split('x'))
             size = SIZES_4K.get(size, '2160x3840' if width < height else '2048x2048' if width == height else '3840x2160')
         prompt = re.sub(r'\n{3,}', '\n\n', NEGATIVE_BLOCK.sub('\n', value['prompt'])).strip() if self.sanitize else value['prompt']
-        if self.prefer_responses and value['mask'] is None:
+        use_responses = (self.prefer_responses or session_context is not None or value.get('allow_multi_image')) and value['mask'] is None
+        if use_responses:
             ratio = _aspect_ratio_tag(size)
             resp_prompt = f'[Aspect Ratio {ratio}] {prompt}' if (ratio and ratio not in prompt) else prompt
+            input_messages = []
+            if session_context and session_context.get('replay_turns'):
+                for idx, turn in enumerate(session_context['replay_turns'], start=1):
+                    prior_prompt = turn.get('prompt') or f'Previous image {idx} in this series'
+                    input_messages.append({
+                        'type': 'message',
+                        'role': 'user',
+                        'content': [{'type': 'input_text', 'text': prior_prompt}],
+                    })
+                    img = turn['image']
+                    input_messages.append({
+                        'type': 'message',
+                        'role': 'user',
+                        'content': [
+                            {'type': 'input_image', 'image_url': 'data:' + img['mime_type'] + ';base64,' + img['data']},
+                            {'type': 'input_text', 'text': f'Reference output from previous turn #{idx} in this same visual series. Preserve consistent art direction, lighting, palette, and subject identity.'},
+                        ],
+                    })
             content = [{'type': 'input_image', 'image_url': 'data:' + item['mime_type'] + ';base64,' + item['data']} for item in value['images']]
             content.append({'type': 'input_text', 'text': resp_prompt})
-            tool = {'type': 'image_generation', 'action': value['action'], 'model': model, 'size': size,
+            input_messages.append({'type': 'message', 'role': 'user', 'content': content})
+            effective_action = 'edit' if (value['action'] == 'edit' or (session_context and session_context.get('replay_turns'))) else value['action']
+            tool = {'type': 'image_generation', 'action': effective_action, 'model': model, 'size': size,
                     'quality': 'high' if value['quality'] == 'auto' else value['quality'],
                     'background': value['background'], 'output_format': 'png', 'partial_images': 3}
             if value.get('complexity') is not None:
                 tool['complexity'] = value['complexity']
-            return '/responses', {'json': {'model': self.session_model, 'instructions': value['instructions'] or INSTRUCTIONS,
-                'input': [{'type': 'message', 'role': 'user', 'content': content}], 'tools': [tool],
-                'tool_choice': {'type': 'image_generation'}, 'stream': True}}, True
+            body = {
+                'model': self.session_model,
+                'instructions': value['instructions'] or INSTRUCTIONS,
+                'input': input_messages,
+                'tools': [tool],
+                'tool_choice': 'auto' if value.get('allow_multi_image') else {'type': 'image_generation'},
+                'stream': True,
+            }
+            if session_context:
+                body['prompt_cache_key'] = session_context['prompt_cache_key']
+                if session_context.get('last_response_id') and session_context.get('session_mode') != 'history_replay':
+                    body['previous_response_id'] = session_context['last_response_id']
+            return '/responses', {'json': body}, True
         fields = {'model': model, 'prompt': prompt, 'size': size}
         if value['background'] != 'auto':
             fields['background'] = value['background']
@@ -290,12 +441,21 @@ class Execution:
         if model not in self.models:
             raise ValueError('capability_not_supported')
         value = payload(value)
-        row, fresh = self.calls.reserve(organization, caller, operation, task, model, value, account, ceiling, action=value['action'])
+        session_id, session_context = self._build_session_context(organization, caller, value)
+        effective_account = account
+        if session_context and session_context.get('pinned_account_id'):
+            if effective_account and effective_account != session_context['pinned_account_id']:
+                raise Conflict('session_account_mismatch')
+            effective_account = session_context['pinned_account_id']
+        row, fresh = self.calls.reserve(
+            organization, caller, operation, task, model, value, effective_account, ceiling,
+            action=value['action'], session_id=session_id,
+        )
         if not fresh:
             return self.calls.project(row)
         try:
             base, key = origin(row['api_url']), self.calls.credential(row)
-            endpoint, arguments, streaming = self.request(value, model)
+            endpoint, arguments, streaming = self.request(value, model, session_context=session_context)
         except (ValueError, Conflict):
             self.calls.diagnosed(row['id'], 'prepare', 'request_preparation_failed')
             self.calls.rejected(row['id'])
@@ -319,7 +479,17 @@ class Execution:
                         self.calls.rejected(row['id'])
                     elif response.is_success:
                         stage = 'decode'
-                        self.finish(row['id'], read_result(response, streaming))
+                        images_out, provider_response_id = read_result(response, streaming)
+                        self.finish(
+                            row['id'],
+                            images_out,
+                            provider_id=request_id,
+                            provider_response_id=provider_response_id,
+                            session_id=session_id,
+                            organization=organization,
+                            account_id=row['account_id'],
+                            prompt_text=value['prompt'],
+                        )
                     else:
                         self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
         except ProxyUnavailable:
@@ -336,7 +506,20 @@ class Execution:
             self.calls.diagnosed(row['id'], stage, 'invalid_image_response', status, request_id)
         return self.calls.project(self.calls.get(organization, row['id'], caller))
 
-    def finish(self, call_id, output, *, reason_code=None, provider_id=None, error_detail=None):
+    def finish(
+        self,
+        call_id,
+        output,
+        *,
+        reason_code=None,
+        provider_id=None,
+        provider_response_id=None,
+        error_detail=None,
+        session_id=None,
+        organization=None,
+        account_id=None,
+        prompt_text=None,
+    ):
         timestamp = now()
         error_json = json.dumps({'code': reason_code, 'message': error_detail}, ensure_ascii=False) if error_detail else None
         with self.calls.store.connect() as db:
@@ -345,11 +528,26 @@ class Execution:
             if row is None or row['state'] != 'acceptance_unknown':
                 return
             if output is not None:
-                encrypted = self.calls.store.cipher.encrypt(json.dumps(output).encode())
+                stored_payload = {'images': output} if isinstance(output, list) else output
+                encrypted = self.calls.store.cipher.encrypt(json.dumps(stored_payload).encode())
                 db.execute('INSERT INTO channel_results VALUES (?,?,?)', (call_id, encrypted, timestamp))
-                db.execute("UPDATE channel_calls SET state='completed',accepted=1,provider_request_id=COALESCE(?,provider_request_id),"
-                           "updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
-                           (provider_id, timestamp, timestamp, call_id))
+                db.execute(
+                    "UPDATE channel_calls SET state='completed',accepted=1,"
+                    "provider_request_id=COALESCE(?,provider_request_id),"
+                    "provider_response_id=COALESCE(?,provider_response_id),"
+                    "updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
+                    (provider_id, provider_response_id, timestamp, timestamp, call_id),
+                )
+                if session_id and organization and account_id:
+                    self.calls.upsert_session(
+                        db,
+                        organization,
+                        session_id,
+                        account_id,
+                        call_id,
+                        provider_response_id,
+                        {'call_id': call_id, 'prompt': (prompt_text or '')[:4000], 'response_id': provider_response_id},
+                    )
             else:
                 db.execute("UPDATE channel_calls SET state='failed',accepted=1,provider_request_id=COALESCE(?,provider_request_id),"
                            "reason_code=?,error_json=?,updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
@@ -361,4 +559,11 @@ class Execution:
             result = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (call_id,)).fetchone()
         if result is None:
             raise Conflict('result_not_available')
-        return {**self.calls.project(row), 'image': json.loads(self.calls.store.cipher.decrypt(result['ciphertext']))}
+        decoded = json.loads(self.calls.store.cipher.decrypt(result['ciphertext']))
+        if isinstance(decoded, dict) and isinstance(decoded.get('images'), list) and decoded['images']:
+            images_out = decoded['images']
+            primary = images_out[0]
+        else:
+            primary = decoded
+            images_out = [decoded]
+        return {**self.calls.project(row), 'image': primary, 'images': images_out}

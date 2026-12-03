@@ -62,9 +62,24 @@ class Calls:
             if 'error_json' not in columns:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN error_json TEXT')
             for name, kind in [('diagnostic_code', 'TEXT'), ('diagnostic_stage', 'TEXT'),
-                               ('upstream_status', 'INTEGER')]:
+                               ('upstream_status', 'INTEGER'), ('session_id', 'TEXT'),
+                               ('provider_response_id', 'TEXT')]:
                 if name not in columns:
                     db.execute(f'ALTER TABLE channel_calls ADD COLUMN {name} {kind}')
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS channel_sessions (
+                  organization_id TEXT NOT NULL,
+                  session_id TEXT NOT NULL,
+                  account_id TEXT NOT NULL,
+                  prompt_cache_key TEXT NOT NULL,
+                  last_call_id TEXT,
+                  last_response_id TEXT,
+                  turns_json TEXT NOT NULL DEFAULT '[]',
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  PRIMARY KEY (organization_id, session_id)
+                );
+            ''')
 
     @staticmethod
     def project(row):
@@ -76,7 +91,7 @@ class Calls:
         raw_limit = row.get('concurrent_limit')
         concurrent_limit = raw_limit if isinstance(raw_limit, int) and 1 <= raw_limit <= 20 else 4
         error_detail = json.loads(row.get('error_json') or 'null')
-        return {'schema_version': 1, 'call_id': row['id'], 'task_id': row['task_id'],
+        projected = {'schema_version': 1, 'call_id': row['id'], 'task_id': row['task_id'],
                 'account_id': row['account_id'], 'model_id': row['model_id'],
                 'account_name': row.get('account_name'), 'account_status': row.get('account_status'),
                 'concurrent_limit': concurrent_limit,
@@ -89,6 +104,11 @@ class Calls:
                 'settlement': {'amount': row['settlement_amount'], 'unit': 'USD',
                                'source': row['settlement_source']},
                 'created_at': row['created_at'], 'updated_at': row['updated_at']}
+        if row.get('session_id'):
+            projected['session_id'] = row['session_id']
+        if row.get('provider_response_id'):
+            projected['provider_response_id'] = row['provider_response_id']
+        return projected
 
     def get(self, organization, call_id, caller=None):
         with self.store.connect() as db:
@@ -168,7 +188,55 @@ class Calls:
                 'summary': {'task_count': len(amounts), 'budget': total('budget_amount'),
                             'settlement': total('settlement_amount')}}
 
-    def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *, action="generate"):
+    def get_session(self, organization, session_id):
+        with self.store.connect() as db:
+            row = db.execute(
+                'SELECT * FROM channel_sessions WHERE organization_id=? AND session_id=?',
+                (organization, session_id),
+            ).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        try:
+            data['turns'] = json.loads(data.get('turns_json') or '[]')
+        except (ValueError, TypeError):
+            data['turns'] = []
+        return data
+
+    def upsert_session(self, db, organization, session_id, account_id, call_id, provider_response_id, turn_entry):
+        timestamp = now()
+        existing = db.execute(
+            'SELECT * FROM channel_sessions WHERE organization_id=? AND session_id=?',
+            (organization, session_id),
+        ).fetchone()
+        if existing is None:
+            turns = [turn_entry] if turn_entry else []
+            db.execute(
+                '''INSERT INTO channel_sessions
+                   (organization_id, session_id, account_id, prompt_cache_key, last_call_id, last_response_id, turns_json, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)''',
+                (organization, session_id, account_id, f'vf-img-sess-{session_id}', call_id,
+                 provider_response_id, json.dumps(turns, ensure_ascii=False), timestamp, timestamp),
+            )
+            return
+        try:
+            turns = json.loads(existing['turns_json'] or '[]')
+            if not isinstance(turns, list):
+                turns = []
+        except (ValueError, TypeError):
+            turns = []
+        if turn_entry and not any(isinstance(t, dict) and t.get('call_id') == call_id for t in turns):
+            turns.append(turn_entry)
+            if len(turns) > 12:
+                turns = [turns[0], *turns[-11:]]
+        db.execute(
+            '''UPDATE channel_sessions
+               SET last_call_id=?, last_response_id=COALESCE(?, last_response_id), turns_json=?, updated_at=?
+               WHERE organization_id=? AND session_id=?''',
+            (call_id, provider_response_id, json.dumps(turns, ensure_ascii=False), timestamp, organization, session_id),
+        )
+
+    def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *, action="generate", session_id=None):
         if action not in {'generate', 'edit'}:
             raise ValueError('invalid_operation')
         # A ceiling is a reservation, never a fabricated preflight estimate or settlement.
@@ -188,6 +256,15 @@ class Calls:
                 if previous['digest'] != digest:
                     raise Conflict('idempotency_conflict')
                 return dict(previous), False
+            if session_id:
+                session_row = db.execute(
+                    'SELECT account_id FROM channel_sessions WHERE organization_id=? AND session_id=?',
+                    (organization, session_id),
+                ).fetchone()
+                if session_row is not None:
+                    if account_id and account_id != session_row['account_id']:
+                        raise Conflict('session_account_mismatch')
+                    account_id = session_row['account_id']
             if account_id:
                 account = Accounts.row(db, organization, account_id)
             else:
@@ -227,11 +304,11 @@ class Calls:
             call_id, timestamp = str(uuid.uuid4()), now()
             db.execute('''INSERT INTO channel_calls
                 (id,organization_id,caller_id,operation_id,digest,task_id,account_id,credential_version,
-                 quota_subject_id,model_id,state,reservation_amount,created_at,updated_at,api_url,proxy_json,action,concurrent_limit)
-                VALUES (?,?,?,?,?,?,?,?,?,?,'acceptance_unknown',?,?,?,?,?,?,?)''',
+                 quota_subject_id,model_id,state,reservation_amount,created_at,updated_at,api_url,proxy_json,action,concurrent_limit,session_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,'acceptance_unknown',?,?,?,?,?,?,?,?)''',
                 (call_id, organization, caller, operation, digest, task, account['id'],
                  account['credential_version'], account['quota_subject_id'], model, ceiling, timestamp, timestamp,
-                 account['api_url'], account['proxy_json'], action, concurrent_limit))
+                 account['api_url'], account['proxy_json'], action, concurrent_limit, session_id))
             return dict(db.execute('SELECT * FROM channel_calls WHERE id=?', (call_id,)).fetchone()), True
 
     def credential(self, row):
