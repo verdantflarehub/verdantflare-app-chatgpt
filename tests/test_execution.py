@@ -15,7 +15,7 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 from chatgpt_channel.execution import MODEL
-from chatgpt_channel.server import ChatGPT, create_execution
+from chatgpt_channel.server import ChatGPT, create_app, create_execution
 from chatgpt_channel.store import Store
 
 buffer = io.BytesIO()
@@ -105,6 +105,51 @@ class ExecutionTest(unittest.TestCase):
         return self.api.post('/v1/calls', headers=self.headers, json={
             'idempotency_key': operation, 'task_id': operation, 'model_id': MODEL, 'capability': 'image',
             'payload': {'prompt': 'synthetic test'}, 'budget_limit': '2', **changes})
+
+    def test_image_catalog_is_declared_and_execution_only(self):
+        from hashlib import sha256
+
+        schema = {'type': 'object', 'properties': {'prompt': {'type': 'string'}}}
+        entry = {'capability_id': 'image.generate', 'type': 'image', 'model_id': MODEL,
+                 'operation': 'image.generate', 'parameter_schema': schema, 'execution_state': 'enabled'}
+        path = self.path.with_name('channel.yaml')
+        path.write_text(json.dumps({'schema_version': 1, 'channel_id': 'chatgpt', 'capabilities': [
+            {**entry, 'private_metadata': 'must not be included'},
+            {**entry, 'capability_id': 'unsupported', 'model_id': 'unknown'},
+            {**entry, 'capability_id': 'wrong-media', 'type': 'video'},
+        ]}))
+        with patch.dict('os.environ', {'CHANNEL_METADATA_FILE': str(path)}):
+            api = TestClient(create_execution(self.service, 'e' * 40))
+        self.addCleanup(api.close)
+        url = '/v1/capabilities'
+        headers = {'Authorization': self.headers['Authorization'], 'X-Caller-Id': 'image-mcp'}
+        self.assertEqual(api.get(url).status_code, 401)
+        self.assertEqual(api.get(url, headers={**headers, 'X-Caller-Id': 'video-mcp'}).status_code, 403)
+        self.assertEqual(api.get(url, headers=[*headers.items(), ('X-Caller-Id', 'image-mcp')]).status_code, 403)
+        self.assertEqual(api.get(url + '?org=other', headers=headers).status_code, 403)
+        self.assertEqual(api.post(url, headers=headers).status_code, 405)
+        self.assertEqual(api.get(url, headers=headers).json(), {
+            'schema_version': 1, 'channel_id': 'chatgpt', 'version': sha256(path.read_bytes()).hexdigest(),
+            'capabilities': [entry],
+        })
+        self.service.execution.models = {'gpt-image-2.6-flare'}
+        self.assertEqual(api.get(url, headers=headers).json()['capabilities'][0]['execution_state'], 'disabled')
+        self.service.execution.models = {MODEL}
+        self.service.accepting = False
+        self.assertEqual(api.get(url, headers=headers).json()['capabilities'][0]['execution_state'], 'disabled')
+        with TestClient(create_app(self.service, 'm' * 40)) as management:
+            self.assertEqual(management.get(url, headers={'Authorization': 'Bearer ' + 'm' * 40}).status_code, 404)
+        self.assertEqual(self.requests, [])
+
+    def test_unavailable_catalog_preserves_existing_call_lookup(self):
+        path = self.path.with_name('channel.yaml')
+        path.write_text('capabilities: [')
+        with patch.dict('os.environ', {'CHANNEL_METADATA_FILE': str(path)}):
+            api = TestClient(create_execution(self.service, 'e' * 40))
+        self.addCleanup(api.close)
+        self.assertEqual(api.get('/v1/capabilities', headers=self.headers).status_code, 503)
+        self.assertEqual(api.get('/v1/calls/by-idempotency/unknown', headers=self.headers).status_code, 404)
+        self.assertEqual(self.requests, [])
 
     def test_generation_4k_parameters_and_encrypted_result_after_archival(self):
         response = self.submit(payload={'prompt': 'synthetic test', 'prefer_4k': True, 'size': '1152x2048',

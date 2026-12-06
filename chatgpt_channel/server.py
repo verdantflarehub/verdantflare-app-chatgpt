@@ -20,6 +20,7 @@ from .accounts import Accounts
 from .profile import origin
 from .store import Store, Conflict
 from .calls import Calls
+from .capabilities import load_catalog, project_catalog
 from .execution import Execution
 from .dashboard import DashboardAssets
 from .ownership import execution_owner
@@ -286,15 +287,25 @@ def create_app(service=None, token=None):
 
 
 def create_execution(service, token):
+    catalog = load_catalog(os.getenv('CHANNEL_METADATA_FILE'))
+
     async def execute(request):
         try:
             authorization = request.headers.getlist('authorization')
             if len(token) < 32 or len(authorization) != 1 or not hmac.compare_digest(authorization[0], 'Bearer ' + token):
                 raise APIError('unauthorized', 401)
-            if request.url.query or len(request.headers.getlist('x-organization-id')) != 1 or len(request.headers.getlist('x-caller-id')) != 1:
+            if request.url.query or len(request.headers.getlist('x-caller-id')) != 1:
+                raise APIError('invalid_identity', 403)
+            caller = request.headers.get('x-caller-id', '')
+            if request.url.path == '/v1/capabilities':
+                if caller != 'image-mcp':
+                    raise APIError('forbidden', 403)
+                if catalog is None:
+                    raise APIError('capability_catalog_unavailable', 503)
+                return response(project_catalog(catalog, service.execution.models, service.accepting))
+            if len(request.headers.getlist('x-organization-id')) != 1:
                 raise APIError('invalid_identity', 403)
             org = request.headers.get('x-organization-id', '')
-            caller = request.headers.get('x-caller-id', '')
             if not IDENTITY.fullmatch(org) or caller != 'image-mcp':
                 raise APIError('forbidden', 403)
             if request.method == 'POST':
@@ -338,7 +349,7 @@ def create_execution(service, token):
             return response({'error': 'call_not_found'}, 404)
         except (ValueError, TypeError, AttributeError):
             return response({'error': 'invalid_request'}, 400)
-    return Starlette(routes=[Route('/v1/calls', execute, methods=['POST']),
+    return Starlette(routes=[Route('/v1/capabilities', execute), Route('/v1/calls', execute, methods=['POST']),
         Route('/v1/calls/cleanup-unknown', execute, methods=['POST']),
         Route('/v1/calls/by-idempotency/{operation_id}', execute),
         Route('/v1/calls/{call_id:uuid}', execute), Route('/v1/calls/{call_id:uuid}/result', execute)])
