@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import time
 import uuid
 from contextlib import nullcontext
 
@@ -259,9 +260,11 @@ def final_image(data, *, sse=False):
     return images_list[-1]
 
 
-def read_result(response, streaming):
+def read_result(response, streaming, *, deadline=None):
     raw = bytearray()
     for part in response.iter_bytes():
+        if deadline is not None and time.monotonic() > deadline:
+            raise httpx.ReadTimeout('stream_total_timeout')
         raw.extend(part)
         if len(raw) > 128 * 1024 * 1024:
             raise ValueError('response_too_large')
@@ -300,6 +303,11 @@ class Execution:
         self.sanitize = os.environ.get('CHATGPT_AUTO_SANITIZE_NEGATIVE_PROMPTS', 'true').lower() in {'true', '1', 'yes'}
         self.session_model = os.environ.get('CHATGPT_SESSION_MODEL', 'gpt-5.6-luna')
         self.actor_auth = os.environ.get('CHATGPT_ACTOR_AUTH', 'local-image-extension')
+        try:
+            configured_timeout = float(os.environ.get('CHATGPT_STREAM_TOTAL_TIMEOUT', '300'))
+        except ValueError:
+            configured_timeout = 300.0
+        self.stream_total_timeout = configured_timeout if configured_timeout > 0 else 300.0
         with calls.store.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS channel_results ('
                        'call_id TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, created_at TEXT NOT NULL)')
@@ -469,8 +477,12 @@ class Execution:
                 raise ProxyUnavailable()
             with self.transport(organization, json.loads(row['proxy_json'])) if self.transport else nullcontext(self.client) as client:
                 session_mode = session_context.get('session_mode') if session_context else None
+                deadline = time.monotonic() + self.stream_total_timeout
                 for attempt in range(2):
-                    with client.stream('POST', base + endpoint, headers=headers, timeout=300,
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise httpx.ReadTimeout('stream_total_timeout')
+                    with client.stream('POST', base + endpoint, headers=headers, timeout=remaining,
                                        follow_redirects=False, **arguments) as response:
                         stage, status = 'response', response.status_code
                         request_id = response.headers.get('x-request-id')
@@ -498,7 +510,7 @@ class Execution:
                             break
                         elif response.is_success:
                             stage = 'decode'
-                            images_out, provider_response_id = read_result(response, streaming)
+                            images_out, provider_response_id = read_result(response, streaming, deadline=deadline)
                             self.finish(
                                 row['id'],
                                 images_out,

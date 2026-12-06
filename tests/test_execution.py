@@ -5,6 +5,7 @@ from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +47,13 @@ class ExecutionTest(unittest.TestCase):
             if self.mode == 'partial':
                 data = {'type': 'response.image_generation_call.partial_image', 'partial_image_b64': IMAGE}
                 return httpx.Response(200, content='data: ' + json.dumps(data) + '\n\ndata: [DONE]\n\n')
+            if self.mode == 'slow_trickle':
+                class _SlowStream(httpx.SyncByteStream):
+                    def __iter__(self_inner):
+                        for _ in range(10):
+                            time.sleep(0.03)
+                            yield b'data: {"type":"response.in_progress"}\n\n'
+                return httpx.Response(200, stream=_SlowStream())
             if self.mode == 'sse':
                 partial = {'type': 'response.image_generation_call.partial_image', 'partial_image_b64': 'not-final'}
                 final = {'item': {'id': 'ig_single', 'type': 'image_generation_call', 'status': 'completed', 'result': IMAGE}}
@@ -383,3 +391,15 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(cont['session_id'], f"call-{first['call_id']}")
         req2 = json.loads(self.requests[1].content)
         self.assertEqual(req2['previous_response_id'], 'resp_multi_1')
+
+    def test_stream_total_timeout_aborts_slow_trickle_stream(self):
+        self.service.execution.prefer_responses = True
+        self.service.execution.stream_total_timeout = 0.08
+        self.mode = 'slow_trickle'
+        res = self.submit('slow-trickle-1', payload={'prompt': 'slow stream test'}).json()
+        self.assertEqual(res['state'], 'acceptance_unknown')
+        self.assertIsNone(res['accepted'])
+        self.assertEqual(res['reason_code'], 'upstream_timeout')
+        row = self.service.calls.get('org', res['call_id'])
+        self.assertEqual(row['diagnostic_code'], 'upstream_timeout')
+        self.assertEqual(row['diagnostic_stage'], 'decode')
