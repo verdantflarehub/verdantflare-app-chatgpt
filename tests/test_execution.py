@@ -424,6 +424,8 @@ class ExecutionTest(unittest.TestCase):
         req1 = json.loads(self.requests[0].content)
         self.assertEqual(req1['tool_choice'], 'auto')
         res1 = self.api.get('/v1/calls/' + first['call_id'] + '/result', headers=self.headers).json()
+        self.assertEqual(res1['upstream_request_count'], 1)
+        self.assertEqual(len(self.requests), 1)
         self.assertEqual(res1['image']['data'], IMAGE)
         self.assertEqual(len(res1['images']), 2)
         self.assertEqual(res1['images'][0]['data'], IMAGE)

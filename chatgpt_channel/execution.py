@@ -482,6 +482,7 @@ class Execution:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise httpx.ReadTimeout('stream_total_timeout')
+                    self.calls.record_upstream_attempt(row['id'])
                     with client.stream('POST', base + endpoint, headers=headers, timeout=remaining,
                                        follow_redirects=False, **arguments) as response:
                         stage, status = 'response', response.status_code

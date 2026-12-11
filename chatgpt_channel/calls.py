@@ -63,7 +63,7 @@ class Calls:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN error_json TEXT')
             for name, kind in [('diagnostic_code', 'TEXT'), ('diagnostic_stage', 'TEXT'),
                                ('upstream_status', 'INTEGER'), ('session_id', 'TEXT'),
-                               ('provider_response_id', 'TEXT')]:
+                               ('provider_response_id', 'TEXT'), ('upstream_request_count', 'INTEGER')]:
                 if name not in columns:
                     db.execute(f'ALTER TABLE channel_calls ADD COLUMN {name} {kind}')
             db.executescript('''
@@ -108,7 +108,14 @@ class Calls:
             projected['session_id'] = row['session_id']
         if row.get('provider_response_id'):
             projected['provider_response_id'] = row['provider_response_id']
+        if row.get('upstream_request_count') is not None:
+            projected['upstream_request_count'] = row['upstream_request_count']
         return projected
+
+    def record_upstream_attempt(self, call_id):
+        with self.store.connect() as db:
+            db.execute('UPDATE channel_calls SET upstream_request_count=COALESCE(upstream_request_count,0)+1 '
+                       'WHERE id=?', (call_id,))
 
     def get(self, organization, call_id, caller=None):
         with self.store.connect() as db:
