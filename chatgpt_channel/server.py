@@ -309,6 +309,18 @@ def create_execution(service, token):
             if not IDENTITY.fullmatch(org) or caller != 'image-mcp':
                 raise APIError('forbidden', 403)
             if request.method == 'POST':
+                if request.url.path == '/v1/budget':
+                    value = await body(request, limit=4096)
+                    if set(value) - {'model_id', 'action', 'count'}:
+                        raise APIError('unsupported_parameter', 422)
+                    count = value.get('count', 1)
+                    if (type(count) is not int or not 1 <= count <= 12
+                            or value.get('model_id') not in service.execution.models
+                            or value.get('action') not in ('generate', 'edit', 'inpaint')):
+                        raise APIError('invalid_request', 400)
+                    # A quota percentage is not a conversion rate to requests or USD.
+                    return response({'count': count, 'unit': None, 'amount': None,
+                                     'reason': 'membership_rate_unknown'})
                 if request.url.path == '/v1/calls/cleanup-unknown':
                     value = await body(request)
                     if set(value) - {'operation_ids'}:
@@ -322,7 +334,16 @@ def create_execution(service, token):
                     return response({'error': 'channel_unavailable', 'schema_version': 1,
                                      'accepted': False, 'state': 'rejected'}, 503)
                 value = await body(request, 64 * 1024 * 1024)
-                if set(value) - {'idempotency_key', 'task_id', 'model_id', 'capability', 'payload', 'account_id', 'budget_limit'}:
+                for part in (value, value.get('payload')):
+                    if not isinstance(part, dict):
+                        continue
+                    for key in ('budget_limit', 'budget_unit', 'price_ceiling', 'budget_per_call',
+                                'total_budget', 'points', 'platform_points'):
+                        if key in part:
+                            return response({'error': 'unsupported_parameter', 'field': key, 'accepted': False,
+                                             'message': 'Update the client before submitting.',
+                                             'state': 'rejected', 'schema_version': 1}, 422)
+                if set(value) - {'idempotency_key', 'task_id', 'model_id', 'capability', 'payload', 'account_id'}:
                     raise ValueError('invalid_request')
                 if value.get('capability') != 'image':
                     raise APIError('capability_not_supported')
@@ -334,7 +355,7 @@ def create_execution(service, token):
                     account = str(uuid.UUID(account))
                 return response(await run_in_threadpool(service.execution.submit, org, caller,
                     value['idempotency_key'], value['task_id'], value.get('model_id'), value.get('payload'),
-                    account, value.get('budget_limit')))
+                    account))
             if 'operation_id' in request.path_params:
                 return response(service.calls.by_operation(org, caller, request.path_params['operation_id']))
             call_id = str(request.path_params['call_id'])
@@ -349,7 +370,8 @@ def create_execution(service, token):
             return response({'error': 'call_not_found'}, 404)
         except (ValueError, TypeError, AttributeError):
             return response({'error': 'invalid_request'}, 400)
-    return Starlette(routes=[Route('/v1/capabilities', execute), Route('/v1/calls', execute, methods=['POST']),
+    return Starlette(routes=[Route('/v1/budget', execute, methods=['POST']),
+                             Route('/v1/capabilities', execute), Route('/v1/calls', execute, methods=['POST']),
         Route('/v1/calls/cleanup-unknown', execute, methods=['POST']),
         Route('/v1/calls/by-idempotency/{operation_id}', execute),
         Route('/v1/calls/{call_id:uuid}', execute), Route('/v1/calls/{call_id:uuid}/result', execute)])

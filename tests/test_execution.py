@@ -95,7 +95,7 @@ class ExecutionTest(unittest.TestCase):
         self.service = ChatGPT(Store(str(self.path), self.key), self.http)
         account = self.service.accounts.create('org', 'admin', 'create', {
             'api_url': 'https://gateway.example.invalid/v1', 'api_key': 'synthetic-test-key',
-            'proxy': {'mode': 'direct'}, 'default': True, 'registration': {'budget_limit': '20'}})
+            'proxy': {'mode': 'direct'}, 'default': True, 'registration': {}})
         self.account = self.service.accounts.checked('org', 'admin', account['account_id'], 1, 'active')
         self.api = TestClient(create_execution(self.service, 'e' * 40))
         self.addCleanup(self.api.close)
@@ -104,7 +104,20 @@ class ExecutionTest(unittest.TestCase):
     def submit(self, operation='task', **changes):
         return self.api.post('/v1/calls', headers=self.headers, json={
             'idempotency_key': operation, 'task_id': operation, 'model_id': MODEL, 'capability': 'image',
-            'payload': {'prompt': 'synthetic test'}, 'budget_limit': '2', **changes})
+            'payload': {'prompt': 'synthetic test'}, **changes})
+
+    def test_member_estimate_is_read_only(self):
+        spec = dict(model_id=MODEL, action="edit", count=3)
+        reply = self.api.post("/v1/budget", headers=self.headers, json=spec)
+        self.assertEqual(reply.json(), dict(count=3, amount=None, unit=None, reason="membership_rate_unknown"))
+        self.assertEqual(self.api.post("/v1/budget", json=spec).status_code, 401)
+        for key in ("budget_limit", "budget_unit", "price_ceiling"):
+            rejected = self.submit(**{key: None})
+            self.assertEqual(rejected.status_code, 422)
+            self.assertEqual(rejected.json()["field"], key)
+        with self.service.calls.store.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM channel_calls").fetchone()[0], 0)
+        self.assertEqual(len(self.requests), 0)
 
     def test_image_catalog_is_declared_and_execution_only(self):
         from hashlib import sha256
@@ -241,7 +254,7 @@ class ExecutionTest(unittest.TestCase):
             self.assertEqual(self.submit(mode, payload={'prompt': 'test', 'prefer_4k': True}).json(), result)
             reopened = ChatGPT(Store(str(self.path), self.key), self.http)
             self.assertEqual(reopened.execution.submit('org', 'image-mcp', mode, mode, MODEL,
-                {'prompt': 'test', 'prefer_4k': True}, None, '2'), result)
+                {'prompt': 'test', 'prefer_4k': True}, None), result)
         self.assertEqual(len(self.requests), 5)
         self.assertTrue(all(request.url.path == '/v1/responses' for request in self.requests))
 
@@ -271,11 +284,11 @@ class ExecutionTest(unittest.TestCase):
                 row = self.service.calls.get('org', result['call_id'])
                 self.assertEqual(row['diagnostic_stage'], stage)
                 self.assertEqual(row['upstream_status'], status)
-                self.assertEqual(row['reservation_amount'], '2')
+                self.assertEqual(row['reservation_unknown'], 1)
                 self.assertEqual(row['provider_request_id'], self.upstream_request_id if mode.isdigit() else None)
                 reopened = ChatGPT(Store(str(self.path), self.key), self.http)
                 self.assertEqual(reopened.execution.submit('org', 'image-mcp', mode, mode, MODEL,
-                    {'prompt': 'synthetic test'}, None, '2'), result)
+                    {'prompt': 'synthetic test'}, None), result)
         self.assertEqual(len(self.requests), len(cases))
         self.assertNotIn(b'synthetic-test-key', self.path.read_bytes())
         self.assertNotIn(b'private upstream body', self.path.read_bytes())
@@ -322,7 +335,7 @@ class ExecutionTest(unittest.TestCase):
         self.mode = 'timeout'
         res = self.submit('zombie-1', payload={'prompt': 'test'}).json()
         self.assertEqual(res['state'], 'acceptance_unknown')
-        self.assertEqual(self.service.calls.get('org', res['call_id'])['reservation_amount'], '2')
+        self.assertEqual(self.service.calls.get('org', res['call_id'])['reservation_unknown'], 1)
         cleanup = self.api.post('/v1/calls/cleanup-unknown', headers=self.headers, json={'operation_ids': ['zombie-1']})
         self.assertEqual(cleanup.status_code, 200, cleanup.text)
         data = cleanup.json()
@@ -408,7 +421,7 @@ class ExecutionTest(unittest.TestCase):
         self.mode = 'sse'
         other = self.service.accounts.create('org', 'admin', 'create-2', {
             'api_url': 'https://gateway.example.invalid/v1', 'api_key': 'synthetic-test-key-2',
-            'proxy': {'mode': 'direct'}, 'default': False, 'registration': {'budget_limit': '20'}})
+            'proxy': {'mode': 'direct'}, 'default': False, 'registration': {}})
         other = self.service.accounts.checked('org', 'admin', other['account_id'], 1, 'active')
         first = self.submit('pin-1', payload={'prompt': 'shot 1', 'session_id': 'pin-sess'}).json()
         self.assertEqual(first['account_id'], self.account['account_id'])

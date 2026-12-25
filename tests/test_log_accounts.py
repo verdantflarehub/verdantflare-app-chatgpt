@@ -20,7 +20,7 @@ class LogAccountOptionsTest(unittest.TestCase):
                 ids.append(account['account_id'])
                 if name != 'Unused':
                     accounts.checked(org, 'user', account['account_id'], 1, 'active')
-                    calls.reserve(org, 'image-mcp', name, name, 'model', {'prompt': 'test'}, account['account_id'], '1')
+                    calls.reserve(org, 'image-mcp', name, name, 'model', {'prompt': 'test'}, account['account_id'])
             self.assertEqual(len(calls.list('org')['accounts']), 2)
             with store.connect() as db:
                 db.execute("UPDATE channel_accounts SET status='archived'")

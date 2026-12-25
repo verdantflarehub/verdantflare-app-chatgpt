@@ -445,7 +445,7 @@ class Execution:
             files.append(('mask', ('mask.png', base64.b64decode(value['mask']['data']), value['mask']['mime_type'])))
         return '/images/edits', {'data': fields, 'files': files}, False
 
-    def submit(self, organization, caller, operation, task, model, value, account, ceiling):
+    def submit(self, organization, caller, operation, task, model, value, account):
         if model not in self.models:
             raise ValueError('capability_not_supported')
         value = payload(value)
@@ -456,7 +456,7 @@ class Execution:
                 raise Conflict('session_account_mismatch')
             effective_account = session_context['pinned_account_id']
         row, fresh = self.calls.reserve(
-            organization, caller, operation, task, model, value, effective_account, ceiling,
+            organization, caller, operation, task, model, value, effective_account,
             action=value['action'], session_id=session_id,
         )
         if not fresh:
