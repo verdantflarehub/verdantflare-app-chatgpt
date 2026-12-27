@@ -306,6 +306,15 @@ class ExecutionTest(unittest.TestCase):
             self.assertEqual(row['reservation_amount'], '0')
             self.assertNotIn(identifier.encode(), self.path.read_bytes())
 
+    def test_quote_controls_rejected_before_submission(self):
+        for field in ('budget', 'quote_id', 'approval', 'approved', 'approval_id', 'budget_approved'):
+            for extra in ({field: None}, {'payload': {field: None}}):
+                reply = self.submit(**extra)
+                self.assertEqual(reply.status_code, 422)
+                self.assertEqual(reply.json()['error'], 'unsupported_parameter')
+                self.assertEqual(reply.json()['field'], field)
+                self.assertFalse(reply.json()['accepted'])
+
     def test_invalid_inputs_and_unauthorized_callers_never_reach_gateway(self):
         self.assertEqual(self.api.post('/v1/calls').status_code, 401)
         for changes in ({'model_id': 'unapproved'}, {'budget_limit': None}, {'capability': 'video'},

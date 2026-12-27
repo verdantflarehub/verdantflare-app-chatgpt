@@ -338,7 +338,8 @@ def create_execution(service, token):
                     if not isinstance(part, dict):
                         continue
                     for key in ('budget_limit', 'budget_unit', 'price_ceiling', 'budget_per_call',
-                                'total_budget', 'points', 'platform_points'):
+                                'total_budget', 'points', 'platform_points',
+                                'budget', 'quote_id', 'approval', 'approved', 'approval_id', 'budget_approved'):
                         if key in part:
                             return response({'error': 'unsupported_parameter', 'field': key, 'accepted': False,
                                              'message': 'Update the client before submitting.',
