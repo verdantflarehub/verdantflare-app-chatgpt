@@ -19,6 +19,7 @@ from .store import Conflict, now
 
 # Compatibility identifiers from Image's existing CodexProvider, upgraded for OpenAI Images 2.6.
 MODEL = 'gpt-image-2.6-sunburst'
+QUALITIES = frozenset({'auto', 'low', 'medium', 'high', 'xhigh', 'max', 'hd', 'standard'})
 DEFAULT_MODELS = 'gpt-image-2.6-sunburst,gpt-image-2.6-flare,gpt-image-2.5-sunburst,gpt-image-2.5-flare'
 MODELS = {MODEL, 'gpt-image-2.6-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2'}
 INSTRUCTIONS = (
@@ -68,7 +69,7 @@ def payload(value):
     if type(prefer) is not bool:
         raise ValueError('invalid_prefer_4k')
     quality, background = value.get('quality', 'high'), value.get('background', 'auto')
-    if quality not in {'auto', 'low', 'medium', 'high', 'xhigh', 'max', 'hd', 'standard'} or background not in {'auto', 'opaque', 'transparent'}:
+    if quality not in QUALITIES or background not in {'auto', 'opaque', 'transparent'}:
         raise ValueError('unsupported_parameter')
     complexity = value.get('complexity')
     if complexity is not None and complexity not in {'low', 'medium', 'high'}:

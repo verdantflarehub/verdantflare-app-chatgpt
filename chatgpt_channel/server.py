@@ -311,6 +311,11 @@ def create_execution(service, token):
             if request.method == 'POST':
                 if request.url.path == '/v1/budget':
                     value = await body(request, limit=4096)
+                    if value.get('action') not in ('generate', 'edit', 'inpaint') or 'operation' in value:
+                        from .budget import inquiry
+                        data, status = inquiry(value, catalog, service.execution.models, service.accepting)
+                        return JSONResponse(data, status_code=status, headers={'Cache-Control': 'no-store'})
+                    # Old Image releases use the operation name as action.
                     if set(value) - {'model_id', 'action', 'count'}:
                         raise APIError('unsupported_parameter', 422)
                     count = value.get('count', 1)

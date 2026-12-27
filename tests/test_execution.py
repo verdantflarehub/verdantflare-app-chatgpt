@@ -119,6 +119,35 @@ class ExecutionTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM channel_calls").fetchone()[0], 0)
         self.assertEqual(len(self.requests), 0)
 
+    def test_budget_uses_installed_models_without_account_or_submission(self):
+        row = dict(operation='image.edit', model_id=MODEL, execution_state='enabled')
+        catalog = dict(capabilities=[row, row, dict(row, model_id='absent'),
+                                    dict(row, operation='image.generate', execution_state='disabled')])
+        with patch('chatgpt_channel.server.load_catalog', return_value=catalog):
+            api = TestClient(create_execution(self.service, 'e'*40))
+        self.addCleanup(api.close)
+
+        def post(data):
+            return api.post('/v1/budget', headers=self.headers, json=data)
+
+        query = dict(action='list', operation='image.edit')
+        rows = post(query).json()['models']
+        self.assertEqual([item['model_id'] for item in rows], [MODEL])
+        self.assertIn('high', rows[0]['quality'])
+        self.assertEqual(post(dict(query, operation='image.generate')).json()['models'], [])
+        quote = dict(query, action='quote', model_id=MODEL, count=12, spec=dict(quality='auto', reference_count=2))
+        self.assertEqual(post(quote).json(), dict(source='chatgpt', model_id=MODEL, operation='image.edit',
+                         count=12, unit=None, amount=None, status='unknown', reason='membership_rate_unknown'))
+        for change in [dict(count=True), dict(count=13), dict(spec=dict(reference_count=False)),
+                       dict(spec=dict(quality='invalid')), dict(spec=dict(prompt='secret')), dict(points=None)]:
+            self.assertEqual(post(quote | change).status_code, 422)
+        self.service.accepting = False
+        self.assertEqual(post(query).json()['models'], [])
+        self.assertEqual(post(quote).status_code, 400)
+        with self.service.calls.store.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM channel_calls').fetchone()[0], 0)
+        self.assertFalse(self.requests)
+
     def test_image_catalog_is_declared_and_execution_only(self):
         from hashlib import sha256
 
